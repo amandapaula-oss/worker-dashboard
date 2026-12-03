@@ -3491,6 +3491,11 @@ def _enriquecer_dados_pessoa(df: pd.DataFrame) -> pd.DataFrame:
         # Mascara: linhas que tem PEP proprio (nao vazio)
         pep_proprio = df.get("pep", pd.Series([""] * len(df), index=df.index)).fillna("").astype(str).str.strip()
         tem_pep_proprio = pep_proprio.ne("") & ~pep_proprio.isin(["nan", "None"])
+        # Custo SEM APONTAMENTO no SAP (0h aprovadas no mes) fica sem cliente de proposito (regra
+        # 03/12/26): nao herda o cliente de outra linha da pessoa (receita do racional, distrato,
+        # ou o texto 'nan'). Marcas gravadas pelos rateios SAP do Q2/Q3.
+        _fd = df.get("fonte_dados", pd.Series([""] * len(df), index=df.index)).fillna("").astype(str)
+        sem_apont_sap = _fd.str.contains(r"0h no SAP|\(Sem apontamento\)", regex=True)
         for campo in campos_periodo:
             if campo not in df.columns:
                 continue
@@ -3508,7 +3513,7 @@ def _enriquecer_dados_pessoa(df: pd.DataFrame) -> pd.DataFrame:
             # Pra nome_cliente/vertical: so propaga em linhas sem PEP proprio.
             # pep/pep_base sempre propaga (pra CLTs/PJs cadastrais).
             if campo in ("nome_cliente", "vertical"):
-                mask_vazio = mask_vazio & ~tem_pep_proprio
+                mask_vazio = mask_vazio & ~tem_pep_proprio & ~sem_apont_sap
             df.loc[mask_vazio, campo] = valor_propagado[mask_vazio]
         df.drop(columns=["_pk"], inplace=True, errors="ignore")
 
