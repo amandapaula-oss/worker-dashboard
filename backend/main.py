@@ -2507,6 +2507,27 @@ def _reclassificar_hyper(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+_Q1_CONGELADO_ATE = "2026-03"
+_CAPTURA_Q1_BU: dict = {}
+_Q1_BU_CACHE: dict | None = None
+
+
+def _vertical_cliente_q1_congelada() -> dict:
+    """cliente -> BU que a regra '1 cliente = 1 BU' aplicava no Q1/26 quando o bonus foi apurado.
+    Gerado em 04/12/26 pela moda viva (ver _gera_q1_bu_congelada.py). Q1 nao muda mais com cargas novas."""
+    global _Q1_BU_CACHE
+    if _Q1_BU_CACHE is None:
+        import json
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vertical_cliente_q1_congelada.json")
+        try:
+            with open(p, encoding="utf-8") as f:
+                _Q1_BU_CACHE = json.load(f)
+        except Exception as e:
+            print(f"[q1_bu_congelada] sem arquivo ({e}); Q1 fica sem a regra 1 cliente = 1 BU")
+            _Q1_BU_CACHE = {}
+    return _Q1_BU_CACHE
+
+
 def _aplicar_vertical_por_pep(df: pd.DataFrame) -> pd.DataFrame:
     """Deriva a vertical (BU) a partir do PEP (projeto) e, como fallback, do cliente.
     O projeto define a BU — nao o cadastro da pessoa.
@@ -2641,11 +2662,21 @@ def _aplicar_vertical_por_pep(df: pd.DataFrame) -> pd.DataFrame:
 
     # 3. Consistencia por cliente: 1 cliente = 1 BU. Se o cliente tem alguma
     #    linha com BU oficial, a BU dominante e aplicada em TODAS as linhas dele.
+    #    A BU dominante e a moda de TODOS os periodos, entao uma carga nova
+    #    mudava a BU de meses antigos (04/12/26: o rateio de set/26 levava a
+    #    receita de jan/fev da MOINHO para Health e virava o empate do
+    #    "[Interno] FCamara Brasil" de abr-ago de Finance para Logistics). Por isso:
+    #    - Q1/26 (<= 2026-03) e congelado (bonus ja apurado): usa a BU gravada em
+    #      vertical_cliente_q1_congelada.json, nunca a moda viva;
+    #    - "[Interno] ..." nao e cliente: a partir de abr/26 fica com a BU da linha.
     try:
         BUS_OK = {"BU Finance", "BU Retail", "BU Health", "BU Multisector", "BU Logistics"}
         if "nome_cliente" in df.columns:
             cli = df["nome_cliente"].fillna("").astype(str).str.strip()
             vv = df["vertical"].fillna("").astype(str).str.strip()
+            per = (df["periodo"].fillna("").astype(str).str[:7] if "periodo" in df.columns
+                   else pd.Series("", index=df.index))
+            is_q1 = per.ne("") & (per <= _Q1_CONGELADO_ATE)
             mask_ok = vv.isin(BUS_OK) & cli.ne("") & ~cli.isin(["0", "nan"])
             if mask_ok.any():
                 dom = (df.loc[mask_ok]
@@ -2654,11 +2685,19 @@ def _aplicar_vertical_por_pep(df: pd.DataFrame) -> pd.DataFrame:
                        .agg(lambda s: s.mode().iloc[0]))
                 dom_map = dom.to_dict()
                 cli_bu = cli.map(dom_map)
+                alvo = cli.ne("") & ~cli.isin(["0", "nan"]) & ~vv.isin(BUS_OK) & ~vv.eq("BU Hyper")
+                if os.environ.get("CAPTURA_Q1_BU"):
+                    # so para gerar vertical_cliente_q1_congelada.json (moda viva no Q1)
+                    _cap = cli_bu.notna() & alvo & is_q1
+                    _CAPTURA_Q1_BU.clear()
+                    _CAPTURA_Q1_BU.update({c: dom_map[c] for c in cli[_cap].unique()})
+                else:
+                    # Q1: BU congelada (cliente sem BU congelada fica como esta)
+                    cli_bu = cli_bu.where(~is_q1, cli.map(_vertical_cliente_q1_congelada()))
                 # Preserva BU explicita da linha de origem (planilha): so aplica
                 # a BU dominante onde a linha esta vazia/Others. BU Hyper tambem
                 # eh BU explicita (linhas fonte=Hyper nao viram outras BUs).
-                aplica = (cli_bu.notna() & cli.ne("") & ~cli.isin(["0", "nan"])
-                          & ~vv.isin(BUS_OK) & ~vv.eq("BU Hyper"))
+                aplica = cli_bu.notna() & alvo & (is_q1 | ~cli.str.startswith("[Interno]"))
                 df.loc[aplica, "vertical"] = cli_bu[aplica]
     except Exception as e:
         print(f"[vertical_consistencia_cliente] falhou: {e}")
