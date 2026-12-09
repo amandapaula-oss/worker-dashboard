@@ -3553,6 +3553,15 @@ def _enriquecer_dados_pessoa(df: pd.DataFrame) -> pd.DataFrame:
             # pep/pep_base sempre propaga (pra CLTs/PJs cadastrais).
             if campo in ("nome_cliente", "vertical"):
                 mask_vazio = mask_vazio & ~tem_pep_proprio & ~sem_apont_sap
+            # pep_base de linha com PEP proprio sai do PROPRIO PEP. Herdar o de outra linha
+            # da pessoa no mes jogava a linha na BU do outro projeto (ex.: DASA ago/26 do
+            # Vinicius Felipe caia em BU Finance com o PEP do Banco ABC).
+            # So troca onde antes havia heranca; linha sem nada pra herdar segue vazia (ex.: CLT do
+            # Hyper, que fica na BU Hyper pelas regras do Hyper).
+            if campo == "pep_base":
+                _own = mask_vazio & tem_pep_proprio & valor_propagado.notna()
+                df.loc[_own, campo] = pep_proprio[_own].str.split(".").str[0]
+                mask_vazio = mask_vazio & ~tem_pep_proprio
             df.loc[mask_vazio, campo] = valor_propagado[mask_vazio]
         df.drop(columns=["_pk"], inplace=True, errors="ignore")
 
@@ -4959,6 +4968,17 @@ def get_budget_vs_realizado(
     }
 
 
+SEM_CLIENTE = "(sem cliente)"
+
+
+def _filtra_nome_cliente(df: pd.DataFrame, nome_cliente: str) -> pd.DataFrame:
+    """Filtra pelo cliente (sem diferenciar caixa); "(sem cliente)" pega as linhas com cliente vazio."""
+    col = df["nome_cliente"].fillna("").astype(str).str.strip()
+    if nome_cliente.strip().lower() == SEM_CLIENTE:
+        return df[col.eq("")]
+    return df[col.str.upper() == nome_cliente.upper().strip()]
+
+
 @app.get("/api/nova-base/margem/clientes")
 def get_nova_base_margem_clientes(
     periodos: str = "", empresas: str = "", verticais: str = "", fontes: str = "",
@@ -5001,7 +5021,10 @@ def get_nova_base_margem_clientes(
         if col not in df.columns:
             df[col] = 0.0
         df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
-    df = df[df["nome_cliente"].fillna("").astype(str).str.strip().ne("")]
+    # Custo sem cliente entra numa linha "(sem cliente)": o total da BU na tela
+    # fica igual ao realizado da apuracao do diretor (que conta esse custo).
+    df["nome_cliente"] = df["nome_cliente"].fillna("").astype(str).str.strip()
+    df.loc[df["nome_cliente"].eq(""), "nome_cliente"] = SEM_CLIENTE
     # Margem Bruta = Receita NG + Custo NG (classificacao=custo) + Receita Eco * 33,3%.
     # Ecossistema entra com margem fixa de 33,3% da receita — o custo real
     # de Eco NAO entra na conta.
@@ -5090,7 +5113,7 @@ def get_nova_base_margem_cliente_detalhe(
             df[col] = 0.0
         df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
     if nome_cliente:
-        df = df[df["nome_cliente"].fillna("").astype(str).str.upper().str.strip() == nome_cliente.upper().strip()]
+        df = _filtra_nome_cliente(df, nome_cliente)
     # Margem Bruta = Receita + Custo direto (despesa NAO entra).
     _ma = df["macro_area"].fillna("").astype(str).str.strip().ne("") if "macro_area" in df.columns else pd.Series(False, index=df.index)
     _fs = df["fonte"].fillna("").astype(str).str.strip() if "fonte" in df.columns else pd.Series("", index=df.index)
@@ -5193,7 +5216,7 @@ def get_nova_base_margem_projeto_pessoas(
             df[col] = 0.0
         df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
     if nome_cliente:
-        df = df[df["nome_cliente"].fillna("").astype(str).str.upper().str.strip() == nome_cliente.upper().strip()]
+        df = _filtra_nome_cliente(df, nome_cliente)
     # pep_base ja vem propagado (custo_gerencial herda do racional) — usa a coluna
     if "pep_base" not in df.columns:
         df["pep_base"] = df.get("pep", pd.Series("", index=df.index)).astype(str).str.split(".").str[0]
@@ -5605,7 +5628,7 @@ def get_nova_base_data(
             df = df[mask]
 
     if nome_cliente:
-        df = df[df["nome_cliente"].fillna("").astype(str).str.upper().str.strip() == nome_cliente.upper().strip()]
+        df = _filtra_nome_cliente(df, nome_cliente)
     if nome_pessoa:
         np_clean = df["nome_pessoa"].fillna("").astype(str).str.strip()
         if nome_pessoa.strip().lower() == "(sem pessoa)":
