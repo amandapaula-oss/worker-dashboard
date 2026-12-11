@@ -7,6 +7,7 @@ import { exportTableToExcel } from "../utils/exportExcel";
 import { toTitleCase } from "../utils/format";
 import { theme } from "../theme";
 import DetalheCelulaModal from "../components/DetalheCelulaModal";
+import WarmUpNotice from "../components/WarmUpNotice";
 import { useNovaBaseFilters } from "../contexts/NovaBaseFilters";
 
 const brl = (v: number) =>
@@ -772,7 +773,12 @@ export default function NovaBaseMargemTab() {
         ))}
       </div>
 
-      {loading ? <Spin style={{ display: "block", margin: "2rem auto" }} /> : erro ? (
+      {loading ? (
+        <div>
+          <Spin style={{ display: "block", margin: "2rem auto 0" }} />
+          <WarmUpNotice />
+        </div>
+      ) : erro ? (
         <div style={{ margin: "2rem auto", maxWidth: 560, padding: "1rem 1.2rem", borderRadius: 10,
                       border: "1px solid #f0c2c2", background: "#fdf3f3", color: "#8a2b2b" }}>
           <b>Nao carregou.</b><div style={{ marginTop: 6, fontSize: "0.85rem" }}>{erro}</div>

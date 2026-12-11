@@ -734,6 +734,52 @@ async def health():
     return {"status": "ok"}
 
 
+_warm_thread_lock = __import__("threading").Lock()
+_warming = {"on": False}
+
+
+@app.get("/health/warm")
+@app.head("/health/warm")
+async def health_warm():
+    """Aquece o cache da nova_base em background. SEM autenticacao de proposito.
+
+    Quem chama e o keep-alive do GitHub Actions. O /health nao serve pra isso: e
+    async e nao toca em dado, entao mantinha o processo vivo mas deixava o cache
+    frio — e a primeira pessoa que abria o dash pagava os ~35s de reconstrucao
+    sozinha (e minutos no plano free, que tem 0,1 CPU).
+
+    Nao devolve dado nenhum, e so faz trabalho quando o cache esta FRIO: se ja
+    estiver quente, ou se ja houver uma reconstrucao em curso, volta na hora sem
+    fazer nada. Por isso dispensa token sem virar porta de DoS.
+
+    Responde imediatamente em vez de esperar a carga: no plano free a
+    reconstrucao passa do timeout de request do Render. O ping seguinte (5 min
+    depois) ja encontra quente.
+    """
+    if _cache.get("nova_base") is not None:
+        return {"status": "warm"}
+    with _warm_thread_lock:
+        if _warming["on"]:
+            return {"status": "warming"}
+        _warming["on"] = True
+
+    import threading
+
+    def _warm():
+        try:
+            t = __import__("time").perf_counter()
+            df = _get_nova_base()
+            print(f"[warm] nova_base aquecida em {__import__('time').perf_counter()-t:.1f}s "
+                  f"({len(df)} linhas)")
+        except Exception as e:
+            print(f"[warm] falhou: {e}")
+        finally:
+            _warming["on"] = False
+
+    threading.Thread(target=_warm, daemon=True).start()
+    return {"status": "warming"}
+
+
 @app.on_event("startup")
 async def startup():
     # Tudo em background para o servidor declarar "Live" imediatamente
@@ -2063,24 +2109,59 @@ def get_exportar_xlsx(user=Depends(get_current_user)):
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 _nova_base_lock = __import__("threading").Lock()
 
+_NOVA_BASE_PAGE = 1000      # PostgREST limita a resposta a 1000 linhas; nao da pra aumentar daqui
+_NOVA_BASE_WORKERS = 8      # paginas baixadas em paralelo (I/O bound: o Render free tem 0,1 CPU)
+
+
 def _load_nova_base_supabase() -> pd.DataFrame:
-    """Fetch all rows from Supabase nova_base table."""
+    """Fetch all rows from Supabase nova_base table.
+
+    As paginas sao baixadas EM PARALELO. Antes era um loop sequencial de ~29
+    requisicoes, e o tempo era quase todo ida-e-volta de rede: 13,5s contra 2,7s
+    agora (medido em 11/12/26). O resultado e identico ao sequencial — as paginas
+    sao remontadas na ordem do offset e o DataFrame e construido de uma vez, igual
+    antes (conferido com pd.testing.assert_frame_equal, dtype incluso).
+    """
     url = f"{SUPABASE_URL}/rest/v1/nova_base"
     headers = _supabase_headers()
-    all_rows = []
-    page_size = 1000
-    offset = 0
-    client = httpx.Client(timeout=30)
-    while True:
-        r = client.get(f"{url}?select=*&order=id&offset={offset}&limit={page_size}", headers=headers)
-        if r.status_code != 200:
-            raise RuntimeError(f"Supabase error {r.status_code}: {r.text[:200]}")
-        data = r.json()
+
+    def _page(offset: int) -> list:
+        with httpx.Client(timeout=60) as c:
+            r = c.get(f"{url}?select=*&order=id&offset={offset}&limit={_NOVA_BASE_PAGE}", headers=headers)
+            if r.status_code != 200:
+                raise RuntimeError(f"Supabase error {r.status_code}: {r.text[:200]}")
+            return r.json()
+
+    all_rows: list = []
+    total = None
+    try:
+        with httpx.Client(timeout=30) as c:
+            # count=exact + limit responde 206 Partial Content, nao 200.
+            r = c.get(f"{url}?select=id&limit=1", headers={**headers, "Prefer": "count=exact"})
+            if r.status_code in (200, 206):
+                total = int(r.headers["content-range"].split("/")[-1])
+    except Exception as e:
+        print(f"[nova_base] count=exact falhou ({e}); baixando sequencial")
+    if total is None:
+        print("[nova_base] sem contagem: download sequencial (mais lento)")
+
+    if total is not None:
+        from concurrent.futures import ThreadPoolExecutor
+        offsets = list(range(0, max(total, 1), _NOVA_BASE_PAGE))
+        with ThreadPoolExecutor(max_workers=_NOVA_BASE_WORKERS) as ex:
+            paginas = list(ex.map(_page, offsets))   # ex.map preserva a ordem dos offsets
+        all_rows = [row for p in paginas for row in p]
+        completar = bool(paginas) and len(paginas[-1]) == _NOVA_BASE_PAGE
+    else:
+        completar = True   # count=exact falhou: baixa tudo sequencial, como antes
+
+    # Completa sequencialmente do fim: cobre o fallback acima e as linhas
+    # inseridas entre a contagem e o download.
+    while completar:
+        data = _page(len(all_rows))
         all_rows.extend(data)
-        if len(data) < page_size:
-            break
-        offset += page_size
-    client.close()
+        completar = len(data) == _NOVA_BASE_PAGE
+
     print(f"[nova_base] loaded {len(all_rows)} rows from Supabase")
     df = pd.DataFrame(all_rows)
     # Linhas Budget vivem na mesma tabela mas NAO passam pelo pipeline
